@@ -115,6 +115,7 @@ import org.koin.core.component.inject
 import org.simpmusic.lastfm.completeLogin
 import simpmusic.composeapp.generated.resources.Res
 import simpmusic.composeapp.generated.resources.ai_translate_needs_key
+import simpmusic.composeapp.generated.resources.ai_translate_nothing
 import simpmusic.composeapp.generated.resources.ai_translate_failed
 import simpmusic.composeapp.generated.resources.ai_translating
 import simpmusic.composeapp.generated.resources.added_local_playlist
@@ -293,6 +294,12 @@ class SharedViewModel(
     private val _shareSavedLyrics: MutableStateFlow<Boolean> = MutableStateFlow(true)
     val shareSavedLyrics: StateFlow<Boolean> get() = _shareSavedLyrics
 
+    // The song and length (seconds) the timeline job last asked lyrics for. Declared ahead of init.
+    private var timelineLyricsRequest: Pair<String, Int>? = null
+
+    // AI translations being requested right now; the value says whether the user asked and waits for it.
+    private val pendingAiTranslations = mutableMapOf<Triple<String, String, Int>, Boolean>()
+
     // Declared ahead of the init block that fills it. Off until the user turns the Settings switch on.
     private val wordByWordLyrics = MutableStateFlow(false)
 
@@ -346,9 +353,17 @@ class SharedViewModel(
                                     getCanvas(nowPlaying.mediaItem.mediaId, (timeline.total / 1000).toInt())
                                 }
                                 nowPlaying.songEntity?.let { song ->
-                                    if (nowPlayingScreenData.value.lyricsData == null) {
+                                    val seconds = (timeline.total / 1000).toInt()
+                                    // The length is first seeded from metadata and then replaced by the player's
+                                    // own, usually a little different. That must not fetch the lyrics again while
+                                    // the first fetch is still running, since every fetch can end in an AI request.
+                                    // A large difference means the first length was wrong, so that one does.
+                                    val alreadyAsked =
+                                        timelineLyricsRequest?.let { (id, asked) -> id == song.videoId && abs(asked - seconds) <= 2 } == true
+                                    if (nowPlayingScreenData.value.lyricsData == null && !alreadyAsked) {
+                                        timelineLyricsRequest = song.videoId to seconds
                                         Logger.w(tag, "Get lyrics from format")
-                                        getLyricsFromFormat(nowPlaying.mediaItem.isVideo(), song, (timeline.total / 1000).toInt())
+                                        getLyricsFromFormat(nowPlaying.mediaItem.isVideo(), song, seconds)
                                     }
                                 }
                             }
@@ -406,6 +421,8 @@ class SharedViewModel(
                     it.songEntity?.videoId
                 }.collectLatest { state ->
                     canvasJob?.cancel()
+                    // Before the new state is published, so coming back to a song fetches its lyrics again.
+                    timelineLyricsRequest = null
                     _nowPlayingState.value = state
 
                     // Seed the timeline from METADATA as soon as the track is known, instead of
@@ -1981,9 +1998,9 @@ class SharedViewModel(
     }
 
     /**
-     * Song menu "Translate lyrics with AI". Turns AI translation on, so the next songs are translated
-     * too, and translates the lyrics on screen now. Needs the API key from Settings, which is checked
-     * first: with no key nothing is switched on and nothing is requested.
+     * Song menu "Translate lyrics with AI": translates the lyrics on screen, this once. It leaves the
+     * automatic translation setting as the user set it. Needs the API key from Settings, which is
+     * checked first: with no key nothing is requested.
      */
     fun translateLyricsWithAI() {
         viewModelScope.launch {
@@ -1993,20 +2010,20 @@ class SharedViewModel(
             }
             val videoId = _nowPlayingState.value?.songEntity?.videoId ?: return@launch
             val shown = _nowPlayingScreenData.value.lyricsData?.takeIf { it.videoId == videoId } ?: return@launch
-            dataStoreManager.setUseAITranslation(true)
             makeToast(getString(Res.string.ai_translating))
-            getAITranslationLyrics(videoId, shown.lyrics, notifyFailure = true)
+            getAITranslationLyrics(videoId, shown.lyrics, requestedByUser = true)
         }
     }
 
     private suspend fun getAITranslationLyrics(
         videoId: String,
         lyrics: Lyrics,
-        // True only when the user asked for this translation, so a failure is not just a log line.
-        notifyFailure: Boolean = false,
+        // True only when the user asked for this translation: it then runs with automatic translation
+        // off, and a failure is not just a log line.
+        requestedByUser: Boolean = false,
     ) {
         Logger.d(tag, "Get AI Translation Lyrics for $videoId")
-        if (dataStoreManager.useAITranslation.first() == TRUE &&
+        if ((requestedByUser || dataStoreManager.useAITranslation.first() == TRUE) &&
             dataStoreManager.aiApiKey.first().isNotEmpty() &&
             dataStoreManager.enableTranslateLyric.first() == FALSE
         ) {
@@ -2016,7 +2033,14 @@ class SharedViewModel(
                         videoId,
                         dataStoreManager.translationLanguage.first(),
                     ).firstOrNull()
-            if (savedTranslatedLyrics != null) {
+            // A row with no lines records that the AI found nothing to translate (usually the lyrics are
+            // already in that language). It keeps automatic translation from asking on every replay; the
+            // song menu button still asks again, in case that answer was wrong. Deleting the lyrics
+            // removes the row with them.
+            val nothingToTranslate =
+                savedTranslatedLyrics != null && savedTranslatedLyrics.error && savedTranslatedLyrics.lines.isNullOrEmpty()
+            if (nothingToTranslate && !requestedByUser) return
+            if (savedTranslatedLyrics != null && !nothingToTranslate) {
                 Logger.d(tag, "Get Saved Translated Lyrics")
                 updateLyrics(
                     videoId,
@@ -2034,43 +2058,74 @@ class SharedViewModel(
                     } else {
                         lyrics
                     }
-                lyricsCanvasRepository
-                    .getAITranslationLyrics(
-                        lyricsForAi,
-                        dataStoreManager.translationLanguage.first(),
-                    ).cancellable()
-                    .collectLatest {
-                        val data = it.data
-                        when (it) {
-                            is Resource.Success if (data != null) -> {
-                                Logger.d(tag, "Get AI Translate Lyrics Success")
-                                // Lyrics deleted while the AI was translating them are gone from the cache; their
-                                // translation is dropped, or it would be cached and shown under the next lyrics.
-                                if (lyricsCanvasRepository.getSavedLyrics(videoId).first() == null) return@collectLatest
-                                lyricsCanvasRepository.insertTranslatedLyrics(
-                                    TranslatedLyricsEntity(
-                                        videoId = videoId,
-                                        language = dataStoreManager.translationLanguage.first(),
-                                        error = false,
-                                        lines = data.lines,
-                                        syncType = data.syncType,
-                                    ),
-                                )
-                                updateLyrics(
-                                    videoId,
-                                    0,
-                                    data,
-                                    true,
-                                    LyricsProvider.AI,
-                                )
-                            }
+                val language = dataStoreManager.translationLanguage.first()
+                // Same song, language and words: one request is enough, whoever else asks meanwhile.
+                val request = Triple(videoId, language, lyricsForAi.lines?.map { it.words }.hashCode())
+                // Nothing suspends between this check and the write, and every caller is on the main thread.
+                val pending = pendingAiTranslations[request]
+                if (pending != null) {
+                    pendingAiTranslations[request] = pending || requestedByUser
+                    return
+                }
+                pendingAiTranslations[request] = requestedByUser
+                try {
+                    lyricsCanvasRepository
+                        .getAITranslationLyrics(
+                            lyricsForAi,
+                            language,
+                        ).cancellable()
+                        .collectLatest {
+                            val data = it.data
+                            when (it) {
+                                is Resource.Success if (data != null) -> {
+                                    Logger.d(tag, "Get AI Translate Lyrics Success")
+                                    // Lyrics deleted while the AI was translating them are gone from the cache; their
+                                    // translation is dropped, or it would be cached and shown under the next lyrics.
+                                    if (lyricsCanvasRepository.getSavedLyrics(videoId).first() == null) return@collectLatest
+                                    if (data.lines.isNullOrEmpty()) {
+                                        lyricsCanvasRepository.insertTranslatedLyrics(
+                                            TranslatedLyricsEntity(
+                                                videoId = videoId,
+                                                language = language,
+                                                error = true,
+                                                lines = null,
+                                                syncType = null,
+                                            ),
+                                        )
+                                        if (pendingAiTranslations[request] == true) {
+                                            makeToast(getString(Res.string.ai_translate_nothing))
+                                        }
+                                        return@collectLatest
+                                    }
+                                    lyricsCanvasRepository.insertTranslatedLyrics(
+                                        TranslatedLyricsEntity(
+                                            videoId = videoId,
+                                            language = language,
+                                            error = false,
+                                            lines = data.lines,
+                                            syncType = data.syncType,
+                                        ),
+                                    )
+                                    updateLyrics(
+                                        videoId,
+                                        0,
+                                        data,
+                                        true,
+                                        LyricsProvider.AI,
+                                    )
+                                }
 
-                            else -> {
-                                Logger.w(tag, "Get AI Translate Lyrics Error: ${it.message}")
-                                if (notifyFailure && it is Resource.Error) makeToast(getString(Res.string.ai_translate_failed))
+                                else -> {
+                                    Logger.w(tag, "Get AI Translate Lyrics Error: ${it.message}")
+                                    if (pendingAiTranslations[request] == true && it is Resource.Error) {
+                                        makeToast(getString(Res.string.ai_translate_failed))
+                                    }
+                                }
                             }
                         }
-                    }
+                } finally {
+                    pendingAiTranslations.remove(request)
+                }
             }
         }
     }

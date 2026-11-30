@@ -1,0 +1,39 @@
+diff --git a/service/aiService/src/commonMain/kotlin/org/simpmusic/aiservice/AiService.kt b/service/aiService/src/commonMain/kotlin/org/simpmusic/aiservice/AiService.kt
+index c732fe2..5bf218c 100644
+--- a/service/aiService/src/commonMain/kotlin/org/simpmusic/aiservice/AiService.kt
++++ b/service/aiService/src/commonMain/kotlin/org/simpmusic/aiservice/AiService.kt
+@@ -183,10 +183,19 @@ class AiService(
+                 ?.value ?: jsonContent
+         val cleanedJson = jsonData.replace("```json", "").replace("```", "")
+         val translatedMap = parseTranslations(cleanedJson)
++        // Lite: "nothing to translate" comes back as lyrics with no lines, which the app remembers so
++        // it does not ask again. Only a reply that clearly says so counts: the empty "translations"
++        // the prompt asks for, or every line sent back almost entirely unchanged. A broken or cut-off
++        // reply stays a failure.
++        val nothingToTranslate = Lyrics(error = false, lines = emptyList(), syncType = inputLyrics.syncType)
+         if (translatedMap.isEmpty()) {
+-            throw IllegalStateException(
+-                "Input lyrics are already in the target language ($targetLanguage). Translation aborted.",
+-            )
++            if (hasEmptyTranslations(cleanedJson)) return nothingToTranslate
++            throw IllegalStateException("Unreadable translation reply")
++        }
++        if (translatedMap.keys.containsAll(indexToWords.keys) &&
++            indexToWords.count { (key, words) -> translatedMap[key]?.trim() == words } > indexToWords.size * 0.8f
++        ) {
++            return nothingToTranslate
+         }
+ 
+         // Map translated text back to original lines, preserving all timestamps
+@@ -265,6 +274,11 @@ class AiService(
+                 }
+             }
+ 
++    private fun hasEmptyTranslations(raw: String): Boolean {
++        val translations = (json.parseToJsonElement(raw) as? JsonObject)?.get("translations")
++        return (translations is JsonObject && translations.isEmpty()) || (translations is JsonArray && translations.isEmpty())
++    }
++
+     /**
+      * The `translations` of a reply as line index → text: an object of them (the open schema and
+      * `json_object`), or the list of key/value pairs the strict schema asks for.
