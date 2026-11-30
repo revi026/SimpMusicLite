@@ -2,6 +2,7 @@ package com.maxrave.simpmusic.ui.component
 
 import androidx.compose.animation.Animatable
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
@@ -53,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
@@ -940,6 +942,9 @@ private fun rememberSmoothPlayhead(
     return playhead
 }
 
+/** How long the light takes to pass from the line just sung to the next one. */
+private const val LINE_HANDOVER_MS = 400
+
 /** At most one wipe step per this long: 30 a second, a rate a weak GPU can hold evenly. */
 private const val WIPE_STEP_NANOS = 30_000_000L
 
@@ -1021,6 +1026,8 @@ private fun WipedWord(
     wordEndTimeMs: Long,
     playheadMs: State<Long>,
     isCurrent: Boolean,
+    // 1 while the line is sung, falling to 0 after it.
+    lineFocus: State<Float>,
     customFontSize: TextUnit?,
     pendingColorOverride: Color?,
 ) {
@@ -1036,34 +1043,57 @@ private fun WipedWord(
             textDirection = wordDirection,
         )
 
-    if (!isCurrent) {
-        Text(text = word, style = style, color = pendingColorOverride ?: DimOriginalColor)
-        return
-    }
-
     val durationMs = (wordEndTimeMs - wordStartTimeMs).coerceAtLeast(1L)
     val isRtl = wordDirection == TextDirection.Rtl
+    // The white copy exists only while the line is sung or its light is still fading. Derived, so the
+    // fade itself recomposes nothing: its values are read where the word is drawn.
+    val fading by remember(lineFocus) { derivedStateOf { lineFocus.value > 0f } }
+    // How far the word had lit when last drawn as sung. It fades out like that, so seeking away
+    // from a half-sung line does not flash the rest of it white. Not state: only drawing uses it.
+    val litSoFar = remember { floatArrayOf(0f) }
     Box {
-        Text(text = word, style = style, color = pendingColorOverride ?: DimRichPendingColor)
         Text(
             text = word,
             style = style,
-            color = Color.White,
+            color = pendingColorOverride ?: DimOriginalColor.copy(alpha = 1f),
             modifier =
-                Modifier
-                    .clearAndSetSemantics {}
-                    .drawWithContent {
-                        val progress = ((playheadMs.value - wordStartTimeMs).toFloat() / durationMs).coerceIn(0f, 1f)
-                        if (progress >= 1f) {
-                            drawContent()
-                        } else if (progress > 0f) {
-                            clipRect(
-                                left = if (isRtl) size.width * (1f - progress) else 0f,
-                                right = if (isRtl) size.width else size.width * progress,
-                            ) { this@drawWithContent.drawContent() }
-                        }
-                    },
+                if (pendingColorOverride != null) {
+                    Modifier
+                } else {
+                    Modifier.graphicsLayer {
+                        alpha = DimOriginalColor.alpha + (DimRichPendingColor.alpha - DimOriginalColor.alpha) * lineFocus.value
+                        // Fades the glyphs themselves, with no offscreen buffer for each word.
+                        compositingStrategy = CompositingStrategy.ModulateAlpha
+                    }
+                },
         )
+        if (isCurrent || fading) {
+            Text(
+                text = word,
+                style = style,
+                color = Color.White,
+                modifier =
+                    Modifier
+                        .clearAndSetSemantics {}
+                        .graphicsLayer {
+                            alpha = if (isCurrent) 1f else lineFocus.value
+                            compositingStrategy = CompositingStrategy.ModulateAlpha
+                        }.drawWithContent {
+                            if (isCurrent) {
+                                litSoFar[0] = ((playheadMs.value - wordStartTimeMs).toFloat() / durationMs).coerceIn(0f, 1f)
+                            }
+                            val progress = litSoFar[0]
+                            if (progress >= 1f) {
+                                drawContent()
+                            } else if (progress > 0f) {
+                                clipRect(
+                                    left = if (isRtl) size.width * (1f - progress) else 0f,
+                                    right = if (isRtl) size.width else size.width * progress,
+                                ) { this@drawWithContent.drawContent() }
+                            }
+                        },
+            )
+        }
     }
 }
 
@@ -1106,6 +1136,8 @@ fun RichSyncLyricsLineItem(
         } else {
             rememberSmoothPlayhead(currentTimeMs(), enabled = isCurrent)
         }
+    val handover = tween<Float>(LINE_HANDOVER_MS, easing = FastOutSlowInEasing)
+    val lineFocus = animateFloatAsState(if (isCurrent) 1f else 0f, handover, label = "lineFocus")
     val originalWords = remember(parsedLine.words) { parsedLine.words.joinToString(" ") { it.text } }
     val lineDirection = rememberLyricLayoutDirection(originalWords)
 
@@ -1158,6 +1190,7 @@ fun RichSyncLyricsLineItem(
                             wordEndTimeMs = wordEndTimeMs,
                             playheadMs = playhead,
                             isCurrent = isCurrent,
+                            lineFocus = lineFocus,
                             customFontSize = customFontSize,
                             pendingColorOverride = pendingColorOverride,
                         )
@@ -1189,7 +1222,12 @@ fun RichSyncLyricsLineItem(
                 alignmentText = originalWords,
                 modifier = Modifier.fillMaxWidth(),
                 style = translatedStyleOverride ?: typo().bodyMedium,
-                color = if (isCurrent) DimRomanizedCurrentColor else DimRomanizedColor,
+                color =
+                    animateColorAsState(
+                        if (isCurrent) DimRomanizedCurrentColor else DimRomanizedColor,
+                        tween(LINE_HANDOVER_MS),
+                        label = "romanizedColor",
+                    ).value,
             )
         }
 
@@ -1200,7 +1238,13 @@ fun RichSyncLyricsLineItem(
                 alignmentText = originalWords,
                 modifier = Modifier.fillMaxWidth(),
                 style = translatedStyleOverride ?: typo().bodyMedium,
-                color = translatedColorOverride ?: if (isCurrent) Color.Yellow else DimTranslatedColor,
+                color =
+                    translatedColorOverride
+                        ?: animateColorAsState(
+                            if (isCurrent) Color.Yellow else DimTranslatedColor,
+                            tween(LINE_HANDOVER_MS),
+                            label = "translatedColor",
+                        ).value,
             )
         }
 
