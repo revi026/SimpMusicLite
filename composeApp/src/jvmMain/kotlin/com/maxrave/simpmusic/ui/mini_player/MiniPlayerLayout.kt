@@ -429,7 +429,7 @@ fun MediumMiniLayout(
                                     RichSyncLyricsLineItem(
                                         parsedLine = parsedLine,
                                         translatedWords = null,
-                                        currentTimeMs = lyricsNowMs,
+                                        currentTimeMs = { lyricsNowMs },
                                         isCurrent = true,
                                         customFontSize = typo().bodySmall.fontSize,
                                         modifier = Modifier,
@@ -576,7 +576,7 @@ fun SquareMiniLayout(
                             RichSyncLyricsLineItem(
                                 parsedLine = parsedLine,
                                 translatedWords = null,
-                                currentTimeMs = lyricsNowMs,
+                                currentTimeMs = { lyricsNowMs },
                                 isCurrent = true,
                                 customFontSize = typo().bodySmall.fontSize,
                                 modifier = Modifier.padding(horizontal = 8.dp),
@@ -934,7 +934,7 @@ fun ExpandedMiniLayout(
                                 RichSyncLyricsLineItem(
                                     parsedLine = parsedLine,
                                     translatedWords = null,
-                                    currentTimeMs = lyricsNowMs,
+                                    currentTimeMs = { lyricsNowMs },
                                     isCurrent = true,
                                     customFontSize = typo().bodySmall.fontSize,
                                     customPadding = 4.dp,
