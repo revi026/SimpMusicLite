@@ -47,6 +47,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.drawWithContent
@@ -88,6 +90,7 @@ import com.maxrave.simpmusic.ui.theme.typo
 import com.maxrave.simpmusic.viewModel.NowPlayingScreenData
 import com.maxrave.simpmusic.viewModel.SharedViewModel
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import org.jetbrains.compose.resources.painterResource
 import java.text.Bidi
@@ -652,9 +655,9 @@ fun LyricsView(
                                         parsedLine = parsedLine,
                                         translatedWords = translatedWords,
                                         romanizedWords = romanizedWords,
-                                        // Lite fork: only the sung line reads the clock. Every visible rich line reading
-                                        // it recomposed all of them on each 100 ms tick.
-                                        currentTimeMs = if (index == currentLineIndex) current.current - lyricsOffsetMs else 0L,
+                                        // Lite fork: only the sung line reads the clock, and as a function: reading it
+                                        // here recomposed the whole line on every position tick.
+                                        currentTimeMs = { if (index == currentLineIndex) current.current - lyricsOffsetMs else 0L },
                                         isCurrent = index == currentLineIndex,
                                         customFontSize = if (appleStyle) AppleMusicLyricFontSize else null,
                                         glow = if (appleStyle && index == currentLineIndex) AppleMusicActiveLineGlow else null,
@@ -937,6 +940,133 @@ private fun rememberSmoothPlayhead(
     return playhead
 }
 
+/** At most one wipe step per this long: 30 a second, a rate a weak GPU can hold evenly. */
+private const val WIPE_STEP_NANOS = 30_000_000L
+
+/** How far the wipe may run ahead of the last position the player reported. */
+private const val WIPE_MAX_LEAD_MS = 100L
+
+/** A gap this large is a seek, so the wipe jumps to it instead of easing. */
+private const val WIPE_SEEK_MS = 300L
+
+/** With no new position for this long the player is paused, and no more frames are asked for. */
+private const val WIPE_IDLE_MS = 500L
+
+/**
+ * Lite fork: the playback position for the word wipe. Unlike [rememberSmoothPlayhead] it is not
+ * restarted by every position report, which made it jump to each one: it runs on the frame clock,
+ * is eased towards the reports, never steps back unless the user seeks, and moves in even 30 Hz
+ * steps. Read the result in a draw block only.
+ */
+@Composable
+private fun rememberSteadyPlayhead(
+    positionMs: () -> Long,
+    enabled: Boolean,
+): State<Long> {
+    // A new one when the line starts or stops being sung, so a replayed line never flashes as sung.
+    val playhead = remember(enabled) { mutableLongStateOf(0L) }
+    val position by rememberUpdatedState(positionMs)
+    LaunchedEffect(enabled) {
+        if (!enabled) return@LaunchedEffect
+        var reported = position()
+        playhead.longValue = reported
+        while (true) {
+            var reportedAt = -1L
+            var steppedAt = -1L
+            var playing = true
+            while (playing) {
+                withInfiniteAnimationFrameNanos { now ->
+                    val latest = position()
+                    if (reportedAt < 0L || latest != reported) {
+                        reported = latest
+                        reportedAt = now
+                    }
+                    val sinceReportMs = (now - reportedAt) / 1_000_000L
+                    if (steppedAt < 0L) {
+                        steppedAt = now
+                    } else if (now - steppedAt >= WIPE_STEP_NANOS) {
+                        val shown = playhead.longValue
+                        val advanced = shown + (now - steppedAt) / 1_000_000L
+                        val target = reported + sinceReportMs.coerceAtMost(WIPE_MAX_LEAD_MS)
+                        playhead.longValue =
+                            if (abs(target - advanced) > WIPE_SEEK_MS) {
+                                target
+                            } else {
+                                (advanced + (target - advanced) / 8)
+                                    .coerceAtMost(reported + WIPE_MAX_LEAD_MS)
+                                    .coerceAtLeast(shown)
+                            }
+                        steppedAt = now
+                    }
+                    // Last, so the frame callback plainly returns Unit.
+                    playing = sinceReportMs < WIPE_IDLE_MS
+                }
+            }
+            snapshotFlow { position() }.first { it != reported }
+        }
+    }
+    return playhead
+}
+
+/**
+ * Lite fork: one word lighting up. A dim copy and a white copy are composed once, and the white one
+ * is uncovered by a clip that moves in the draw phase, so singing a word recomposes nothing.
+ * Upstream's [AnimatedWord] rebuilds a Text for every letter, on every frame.
+ */
+@Composable
+private fun WipedWord(
+    word: String,
+    lineDirection: LayoutDirection,
+    wordStartTimeMs: Long,
+    wordEndTimeMs: Long,
+    playheadMs: State<Long>,
+    isCurrent: Boolean,
+    customFontSize: TextUnit?,
+    pendingColorOverride: Color?,
+) {
+    val wordDirection =
+        remember(word, lineDirection) {
+            val fallback =
+                if (lineDirection == LayoutDirection.Rtl) Bidi.DIRECTION_DEFAULT_RIGHT_TO_LEFT else Bidi.DIRECTION_DEFAULT_LEFT_TO_RIGHT
+            if (Bidi(word, fallback).baseIsLeftToRight()) TextDirection.Ltr else TextDirection.Rtl
+        }
+    val style =
+        typo().headlineLarge.copy(
+            fontSize = customFontSize ?: typo().headlineLarge.fontSize,
+            textDirection = wordDirection,
+        )
+
+    if (!isCurrent) {
+        Text(text = word, style = style, color = pendingColorOverride ?: DimOriginalColor)
+        return
+    }
+
+    val durationMs = (wordEndTimeMs - wordStartTimeMs).coerceAtLeast(1L)
+    val isRtl = wordDirection == TextDirection.Rtl
+    Box {
+        Text(text = word, style = style, color = pendingColorOverride ?: DimRichPendingColor)
+        Text(
+            text = word,
+            style = style,
+            color = Color.White,
+            modifier =
+                Modifier
+                    .clearAndSetSemantics {}
+                    .drawWithContent {
+                        val progress = ((playheadMs.value - wordStartTimeMs).toFloat() / durationMs).coerceIn(0f, 1f)
+                        if (progress >= 1f) {
+                            drawContent()
+                        } else if (progress > 0f) {
+                            clipRect(
+                                left = if (isRtl) size.width * (1f - progress) else 0f,
+                                right = if (isRtl) size.width else size.width * progress,
+                            ) { this@drawWithContent.drawContent() }
+                        }
+                    },
+        )
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RichSyncLyricsLineItem(
@@ -945,7 +1075,7 @@ fun RichSyncLyricsLineItem(
     // Static text under a line that lights up word by word. Keeping it out of the FlowRow above is
     // deliberate: the wipe is driven by per-word timings this row does not have and must not fake.
     romanizedWords: String? = null,
-    currentTimeMs: Long,
+    currentTimeMs: () -> Long,
     isCurrent: Boolean,
     customFontSize: TextUnit? = null,
     customPadding: Dp = 12.dp,
@@ -968,7 +1098,14 @@ fun RichSyncLyricsLineItem(
     wrappedLineSpacing: Dp = 0.dp,
     modifier: Modifier = Modifier,
 ) {
-    val playhead = rememberSmoothPlayhead(currentTimeMs, enabled = isCurrent)
+    // Without a glow (Classic, the only style Lite shows) the words are wiped in the draw phase and
+    // nothing here reads the position while composing. The glow style keeps upstream's renderer.
+    val playhead =
+        if (glow == null) {
+            rememberSteadyPlayhead(currentTimeMs, enabled = isCurrent)
+        } else {
+            rememberSmoothPlayhead(currentTimeMs(), enabled = isCurrent)
+        }
     val originalWords = remember(parsedLine.words) { parsedLine.words.joinToString(" ") { it.text } }
     val lineDirection = rememberLyricLayoutDirection(originalWords)
 
@@ -1013,22 +1150,35 @@ fun RichSyncLyricsLineItem(
                         } else {
                             parsedLine.lineEndTimeMs
                         }
-                    AnimatedWord(
-                        word = wordTiming.text,
-                        lineDirection = lineDirection,
-                        wordIndex = index,
-                        wordStartTimeMs = wordTiming.startTimeMs,
-                        wordEndTimeMs = wordEndTimeMs,
-                        currentTimeMs = currentTimeMs,
-                        playheadMs = playhead,
-                        isActive = isCurrent && index == currentWordIndex,
-                        isPast = isCurrent && index < currentWordIndex,
-                        isCurrent = isCurrent,
-                        customFontSize = customFontSize,
-                        glow = glow,
-                        isLastWord = index == parsedLine.words.lastIndex,
-                        pendingColorOverride = pendingColorOverride,
-                    )
+                    if (glow == null) {
+                        WipedWord(
+                            word = wordTiming.text,
+                            lineDirection = lineDirection,
+                            wordStartTimeMs = wordTiming.startTimeMs,
+                            wordEndTimeMs = wordEndTimeMs,
+                            playheadMs = playhead,
+                            isCurrent = isCurrent,
+                            customFontSize = customFontSize,
+                            pendingColorOverride = pendingColorOverride,
+                        )
+                    } else {
+                        AnimatedWord(
+                            word = wordTiming.text,
+                            lineDirection = lineDirection,
+                            wordIndex = index,
+                            wordStartTimeMs = wordTiming.startTimeMs,
+                            wordEndTimeMs = wordEndTimeMs,
+                            currentTimeMs = currentTimeMs(),
+                            playheadMs = playhead,
+                            isActive = isCurrent && index == currentWordIndex,
+                            isPast = isCurrent && index < currentWordIndex,
+                            isCurrent = isCurrent,
+                            customFontSize = customFontSize,
+                            glow = glow,
+                            isLastWord = index == parsedLine.words.lastIndex,
+                            pendingColorOverride = pendingColorOverride,
+                        )
+                    }
                 }
             }
         }

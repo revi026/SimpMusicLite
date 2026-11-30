@@ -305,7 +305,16 @@ class SharedViewModel(
 
     init {
         viewModelScope.launch {
-            dataStoreManager.getString(WORD_BY_WORD_LYRICS_KEY).collect { wordByWordLyrics.value = it == "true" }
+            dataStoreManager
+                .getString(WORD_BY_WORD_LYRICS_KEY)
+                .map { it == "true" }
+                // Saving any other setting emits this one again.
+                .distinctUntilChanged()
+                .collect { enabled ->
+                    wordByWordLyrics.value = enabled
+                    // Lyrics are converted as they load, so the ones on screen are loaded again.
+                    if (_nowPlayingScreenData.value.lyricsData != null) setLyricsProvider()
+                }
         }
         // A custom OpenAI base URL saved without its trailing slash makes the AI client drop the last
         // path segment ("https://host/v1" is requested as "https://host/chat/completions"). Repaired once
